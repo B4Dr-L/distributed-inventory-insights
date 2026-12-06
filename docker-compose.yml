@@ -1,0 +1,91 @@
+services:
+  inventory-db:
+    image: postgres:16-alpine
+    container_name: inventory-db
+    environment:
+      POSTGRES_DB: inventory_db
+      POSTGRES_USER: app_user
+      POSTGRES_PASSWORD: app_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - inventory_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_user -d inventory_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  insights-db:
+    image: postgres:16-alpine
+    container_name: insights-db
+    environment:
+      POSTGRES_DB: insights_db
+      POSTGRES_USER: app_user
+      POSTGRES_PASSWORD: app_password
+    ports:
+      - "5434:5432"
+    volumes:
+      - insights_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_user -d insights_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  spring-inventory:
+    build:
+      context: .
+      dockerfile: spring-inventory/Dockerfile
+    container_name: spring-inventory
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://inventory-db:5432/inventory_db
+      SPRING_DATASOURCE_USERNAME: app_user
+      SPRING_DATASOURCE_PASSWORD: app_password
+      GRPC_SERVER_PORT: 9090
+    ports:
+      - "9090:9090"
+    depends_on:
+      inventory-db:
+        condition: service_healthy
+
+  spring-insights:
+    build:
+      context: .
+      dockerfile: spring-insights/Dockerfile
+    container_name: spring-insights
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://insights-db:5432/insights_db
+      SPRING_DATASOURCE_USERNAME: app_user
+      SPRING_DATASOURCE_PASSWORD: app_password
+      GRPC_SERVER_PORT: 9091
+    ports:
+      - "9091:9091"
+    depends_on:
+      insights-db:
+        condition: service_healthy
+
+  fastapi-orchestrator:
+    build:
+      context: .
+      dockerfile: fastapi-orchestrator/Dockerfile
+    container_name: fastapi-orchestrator
+    environment:
+      INVENTORY_GRPC_ADDR: spring-inventory:9090
+      INSIGHTS_GRPC_ADDR: spring-insights:9091
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-https://api.openai.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+    ports:
+      - "8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - spring-inventory
+      - spring-insights
+
+volumes:
+  inventory_pgdata:
+  insights_pgdata:

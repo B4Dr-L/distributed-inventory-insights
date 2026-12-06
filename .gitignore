@@ -1,0 +1,17 @@
+# Java / Maven
+target/
+*.jar
+*.war
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+fastapi-orchestrator/generated/
+
+# Environment & IDE
+.env
+.idea/
+.vscode/
+*.iml
+.DS_Store

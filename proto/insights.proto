@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package insights;
+
+option java_multiple_files = true;
+option java_package = "com.example.insights.grpc";
+
+service InsightsService {
+  rpc GetCustomer (CustomerRequest) returns (CustomerResponse);
+  rpc ListCustomers (ListCustomersRequest) returns (CustomerListResponse);
+  rpc CreateOrder (CreateOrderRequest) returns (OrderResponse);
+  rpc GetCustomerOrders (CustomerRequest) returns (OrderListResponse);
+  rpc GetTopSellingSkus (TopSkusRequest) returns (TopSkusResponse);
+}
+
+message CustomerRequest {
+  int64 customer_id = 1;
+}
+
+message ListCustomersRequest {
+  string segment = 1; // VIP, REGULAR, AT_RISK (empty = all)
+}
+
+message CustomerResponse {
+  int64 id = 1;
+  string full_name = 2;
+  string email = 3;
+  string segment = 4;
+  string city = 5;
+}
+
+message CustomerListResponse {
+  repeated CustomerResponse customers = 1;
+}
+
+message OrderItemInput {
+  string item_sku = 1;
+  int32 quantity = 2;
+  double unit_price = 3;
+}
+
+message CreateOrderRequest {
+  int64 customer_id = 1;
+  repeated OrderItemInput items = 2;
+}
+
+message OrderItemDetail {
+  string item_sku = 1;
+  int32 quantity = 2;
+  double unit_price = 3;
+}
+
+message OrderResponse {
+  int64 id = 1;
+  int64 customer_id = 2;
+  string status = 3;
+  double total_amount = 4;
+  string created_at = 5;
+  repeated OrderItemDetail items = 6;
+}
+
+message OrderListResponse {
+  repeated OrderResponse orders = 1;
+}
+
+message TopSkusRequest {
+  int32 limit = 1;
+}
+
+message SkuSalesSummary {
+  string item_sku = 1;
+  int32 total_units_sold = 2;
+  double total_revenue = 3;
+}
+
+message TopSkusResponse {
+  repeated SkuSalesSummary skus = 1;
+}

@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package inventory;
+
+option java_multiple_files = true;
+option java_package = "com.example.inventory.grpc";
+
+service InventoryService {
+  rpc GetItemBySku (SkuRequest) returns (ItemResponse);
+  rpc ListItems (ListItemsRequest) returns (ItemListResponse);
+  rpc CreateItem (CreateItemRequest) returns (ItemResponse);
+  rpc AdjustStock (AdjustStockRequest) returns (ItemResponse);
+  rpc GetStockMovements (SkuRequest) returns (StockMovementListResponse);
+}
+
+message SkuRequest {
+  string sku = 1;
+}
+
+message ListItemsRequest {
+  bool low_stock_only = 1;
+  string category = 2;
+}
+
+message CreateItemRequest {
+  string sku = 1;
+  string name = 2;
+  string category = 3;
+  double unit_price = 4;
+  int32 stock_quantity = 5;
+  int32 reorder_threshold = 6;
+}
+
+message AdjustStockRequest {
+  string sku = 1;
+  int32 delta = 2;
+  string reason = 3; // SALE, RESTOCK, ADJUSTMENT
+}
+
+message ItemResponse {
+  int64 id = 1;
+  string sku = 2;
+  string name = 3;
+  string category = 4;
+  double unit_price = 5;
+  int32 stock_quantity = 6;
+  int32 reorder_threshold = 7;
+  bool is_low_stock = 8;
+}
+
+message ItemListResponse {
+  repeated ItemResponse items = 1;
+}
+
+message StockMovementResponse {
+  int64 id = 1;
+  string sku = 2;
+  int32 delta = 3;
+  string reason = 4;
+  string created_at = 5;
+}
+
+message StockMovementListResponse {
+  repeated StockMovementResponse movements = 1;
+}

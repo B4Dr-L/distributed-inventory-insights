@@ -6,7 +6,7 @@ RUN mvn dependency:go-offline -B
 
 COPY proto/inventory.proto src/main/proto/inventory.proto
 COPY spring-inventory/src src
-RUN mvn clean package -DskipTests -B
+RUN mvn clean package -DskipTests -Dproto.dir=src/main/proto -B
 
 FROM eclipse-temurin:17-jre
 WORKDIR /app

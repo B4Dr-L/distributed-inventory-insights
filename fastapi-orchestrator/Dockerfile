@@ -11,6 +11,7 @@ RUN mkdir -p generated && touch generated/__init__.py && \
       --grpc_python_out=./generated \
       ./proto/inventory.proto ./proto/insights.proto
 
+COPY fastapi-orchestrator/app ./app
 COPY fastapi-orchestrator/main.py .
 
 EXPOSE 8000

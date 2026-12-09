@@ -7,10 +7,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.grpc_clients import INSIGHTS_SERVICE, INVENTORY_SERVICE, GrpcGateway
+from app.llm_agent import LlmOrchestrator, PendingActionStore
+from app.policies import PolicyKnowledgeBase
 from app.resilience import DownstreamDomainError, ServiceUnavailableError
-from app.schemas import AdjustStockBody, ChaosToggleBody, CreateItemBody, CreateOrderBody
+from app.schemas import AdjustStockBody, ChaosToggleBody, ChatRequestBody, CreateItemBody, CreateOrderBody
 
 gateway = GrpcGateway()
+policy_kb = PolicyKnowledgeBase()
+action_store = PendingActionStore()
+orchestrator = LlmOrchestrator(gateway=gateway, policies=policy_kb, actions=action_store)
 
 
 @asynccontextmanager
@@ -140,6 +145,7 @@ async def system_status():
     return {
         "overall_status": overall,
         "services": services_health,
+        "llm": orchestrator.llm_config_status(),
         "chaos": gateway.chaos.snapshot(),
         "kpis": kpis,
         "trace": traces,
@@ -254,3 +260,34 @@ async def get_top_selling_skus(
 ):
     skus, trace = gateway.get_top_selling_skus(limit=limit)
     return {"data": skus, "count": len(skus), "trace": [trace.to_dict()]}
+
+
+@app.get("/api/policies/search", tags=["AI Assistant"])
+async def search_policies(
+    q: str = Query(..., min_length=1, description="Search NovaTech operational policies"),
+    top_k: int = Query(default=3, ge=1, le=6),
+):
+    docs, trace = policy_kb.search(query=q, top_k=top_k)
+    return {"data": docs, "count": len(docs), "trace": [trace.to_dict()]}
+
+
+@app.post("/api/chat", tags=["AI Assistant"])
+async def chat_with_assistant(body: ChatRequestBody):
+    history = [m.model_dump() for m in body.history]
+    return orchestrator.chat(user_message=body.message, history=history)
+
+
+@app.get("/api/actions/pending", tags=["AI Assistant"])
+async def list_pending_actions():
+    pending = action_store.list_pending()
+    return {"data": pending, "count": len(pending)}
+
+
+@app.post("/api/actions/{action_id}/approve", tags=["AI Assistant"])
+async def approve_action(action_id: str):
+    return orchestrator.approve_action(action_id)
+
+
+@app.post("/api/actions/{action_id}/reject", tags=["AI Assistant"])
+async def reject_action(action_id: str):
+    return orchestrator.reject_action(action_id)

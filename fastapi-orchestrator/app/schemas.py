@@ -34,3 +34,13 @@ class CreateOrderBody(BaseModel):
 
 class ChaosToggleBody(BaseModel):
     enabled: bool = Field(..., description="True to simulate an outage for this service, False to restore it")
+
+
+class ChatMessage(BaseModel):
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str = Field(..., min_length=1)
+
+
+class ChatRequestBody(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000, examples=["Which low-stock items are top sellers, and what is our VIP stockout policy?"])
+    history: list[ChatMessage] = Field(default_factory=list)

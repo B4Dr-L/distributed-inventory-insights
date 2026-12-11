@@ -9,6 +9,10 @@ __pycache__/
 *.py[cod]
 fastapi-orchestrator/generated/
 
+# Frontend
+node_modules/
+dist/
+
 # Environment & IDE
 .env
 .idea/

@@ -131,11 +131,15 @@ class PolicyKnowledgeBase:
             ]
 
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        short_q = query.strip()
+        if len(short_q) > 40:
+            short_q = short_q[:37] + "..."
         trace = TraceEntry(
             service="policy-rag",
             method="PolicyStore/Search",
             protocol="Local-RAG",
             status="OK",
             latency_ms=latency_ms,
+            params=f'query="{short_q}"',
         )
         return results, trace

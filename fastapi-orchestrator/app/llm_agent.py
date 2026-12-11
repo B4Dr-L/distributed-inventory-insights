@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlparse
 
 from openai import OpenAI
 
@@ -20,7 +22,7 @@ You have tools connected to two independent gRPC microservices (spring-inventory
 Rules:
 1. Always call the relevant tools to fetch live numbers before answering; never invent SKUs, stock counts, customer names, or revenue.
 2. When a question combines stock, customers/sales, and company rules, call multiple tools and synthesize a clear, concise answer (bullet points or compact tables work well).
-3. For any write request (restocking/adjusting inventory or creating an order), call propose_restock or propose_order — never claim the database has already changed before the user clicks Approve.
+3. For any write request (creating a new product, restocking/adjusting inventory, or creating an order), call propose_create_item, propose_restock, or propose_order — never claim the database has already changed before the user clicks Approve.
 4. DEGRADED MODE: If any tool returns {"error": "service_unavailable", ...}, do NOT fabricate data from that service. Answer using the healthy services and policies, and explicitly state which service is currently unavailable.
 """
 
@@ -140,6 +142,25 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "propose_create_item",
+            "description": "Create a human-in-the-loop approval proposal to add a new product SKU to spring-inventory. Does not mutate the database until approved.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sku": {"type": "string", "description": "Unique product SKU, e.g. NV-DOCK-TB4."},
+                    "name": {"type": "string", "description": "Product display name."},
+                    "category": {"type": "string", "description": "Category such as Monitors, Laptops, Accessories, Storage, or Peripherals."},
+                    "unit_price": {"type": "number", "description": "Unit price in USD."},
+                    "stock_quantity": {"type": "integer", "description": "Initial stock quantity."},
+                    "reorder_threshold": {"type": "integer", "description": "Low-stock alert threshold (default 5)."},
+                },
+                "required": ["sku", "name", "category", "unit_price", "stock_quantity"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "propose_order",
             "description": "Create a human-in-the-loop approval proposal to place a new customer order (deducts stock then records order once approved).",
             "parameters": {
@@ -218,23 +239,59 @@ class LlmOrchestrator:
         self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1")
         self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
 
+        self._reachability_cache: tuple[float, bool] | None = None
+
+    def _is_cloud_reachable(self) -> bool:
+        now = time.monotonic()
+        if self._reachability_cache and (now - self._reachability_cache[0]) < 10.0:
+            return self._reachability_cache[1]
+
+        # quick TCP probe against the cloud host (uses zero API quota)
+        parsed = urlparse(self.cloud_base_url)
+        host = parsed.hostname
+        if not host:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            with socket.create_connection((host, port), timeout=1.5):
+                reachable = True
+        except OSError:
+            reachable = False
+
+        self._reachability_cache = (now, reachable)
+        return reachable
+
     def llm_config_status(self) -> dict:
         cloud_configured = bool(self.cloud_api_key) and self.cloud_api_key != "your_gemini_api_key_here"
+        cloud_reachable = self._is_cloud_reachable() if cloud_configured else False
         return {
             "cloud_configured": cloud_configured,
+            "cloud_reachable": cloud_reachable,
             "cloud_model": self.cloud_model,
             "cloud_chaos_outage": self.gateway.chaos.is_outage_enabled("llm-cloud"),
             "ollama_model": self.ollama_model,
             "ollama_base_url": self.ollama_base_url,
         }
 
-    def _call_completion(self, messages: list[dict], traces: list[TraceEntry]) -> tuple[Any, dict]:
+    def _call_completion(
+        self,
+        messages: list[dict],
+        traces: list[TraceEntry],
+        force_ollama: bool = False,
+        prior_failover_reason: str | None = None,
+        on_event: Callable[[dict], None] | None = None,
+    ) -> tuple[Any, dict]:
+        def emit(event: dict) -> None:
+            if on_event:
+                on_event(event)
+
         cloud_configured = bool(self.cloud_api_key) and self.cloud_api_key != "your_gemini_api_key_here"
         cloud_blocked = self.gateway.chaos.is_outage_enabled("llm-cloud")
-        failover_reason: str | None = None
+        failover_reason: str | None = prior_failover_reason
 
-        # try primary cloud provider unless chaos is active or API key is missing
-        if cloud_configured and not cloud_blocked:
+        # try primary cloud provider unless already failed over, chaos is active, or key is missing
+        if not force_ollama and cloud_configured and not cloud_blocked:
+            emit({"type": "status", "label": f"Calling {self.cloud_model}..."})
             start = time.perf_counter()
             try:
                 client = OpenAI(
@@ -251,15 +308,15 @@ class LlmOrchestrator:
                     temperature=0.2,
                 )
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
-                traces.append(
-                    TraceEntry(
-                        service="llm-cloud",
-                        method=f"ChatCompletion/{self.cloud_model}",
-                        protocol="HTTPS",
-                        status="OK",
-                        latency_ms=latency_ms,
-                    )
+                trace = TraceEntry(
+                    service="llm-cloud",
+                    method=f"ChatCompletion/{self.cloud_model}",
+                    protocol="HTTPS",
+                    status="OK",
+                    latency_ms=latency_ms,
                 )
+                traces.append(trace)
+                emit({"type": "trace", "entry": trace.to_dict()})
                 return completion, {
                     "provider": "cloud",
                     "model": self.cloud_model,
@@ -269,34 +326,35 @@ class LlmOrchestrator:
             except Exception as exc:
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 failover_reason = f"Cloud LLM error: {type(exc).__name__}: {str(exc)[:140]}"
-                traces.append(
-                    TraceEntry(
-                        service="llm-cloud",
-                        method=f"ChatCompletion/{self.cloud_model}",
-                        protocol="HTTPS",
-                        status="FAILOVER",
-                        latency_ms=latency_ms,
-                        error=failover_reason,
-                    )
+                trace = TraceEntry(
+                    service="llm-cloud",
+                    method=f"ChatCompletion/{self.cloud_model}",
+                    protocol="HTTPS",
+                    status="FAILOVER",
+                    latency_ms=latency_ms,
+                    error=failover_reason,
                 )
-        else:
+                traces.append(trace)
+                emit({"type": "trace", "entry": trace.to_dict()})
+        elif not force_ollama:
             failover_reason = (
                 "Simulated chaos outage active for llm-cloud"
                 if cloud_blocked
                 else "Cloud LLM_API_KEY not configured"
             )
-            traces.append(
-                TraceEntry(
-                    service="llm-cloud",
-                    method=f"ChatCompletion/{self.cloud_model}",
-                    protocol="HTTPS",
-                    status="CHAOS_OUTAGE" if cloud_blocked else "SKIPPED",
-                    latency_ms=0.0,
-                    error=failover_reason,
-                )
+            trace = TraceEntry(
+                service="llm-cloud",
+                method=f"ChatCompletion/{self.cloud_model}",
+                protocol="HTTPS",
+                status="CHAOS_OUTAGE" if cloud_blocked else "SKIPPED",
+                latency_ms=0.0,
+                error=failover_reason,
             )
+            traces.append(trace)
+            emit({"type": "trace", "entry": trace.to_dict()})
 
         # automatic failover to local Ollama
+        emit({"type": "status", "label": f"Failing over to local Ollama ({self.ollama_model})..."})
         start = time.perf_counter()
         try:
             ollama_messages = []
@@ -329,15 +387,15 @@ class LlmOrchestrator:
                 temperature=0.2,
             )
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
-            traces.append(
-                TraceEntry(
-                    service="llm-ollama",
-                    method=f"ChatCompletion/{self.ollama_model}",
-                    protocol="HTTP",
-                    status="OK",
-                    latency_ms=latency_ms,
-                )
+            trace = TraceEntry(
+                service="llm-ollama",
+                method=f"ChatCompletion/{self.ollama_model}",
+                protocol="HTTP",
+                status="OK",
+                latency_ms=latency_ms,
             )
+            traces.append(trace)
+            emit({"type": "trace", "entry": trace.to_dict()})
             return completion, {
                 "provider": "ollama",
                 "model": self.ollama_model,
@@ -356,6 +414,7 @@ class LlmOrchestrator:
                 error=err,
             )
             traces.append(trace)
+            emit({"type": "trace", "entry": trace.to_dict()})
             raise ServiceUnavailableError(
                 service="llm",
                 reason=f"Both Cloud LLM ({failover_reason}) and Ollama fallback failed ({err})",
@@ -370,44 +429,53 @@ class LlmOrchestrator:
         traces: list[TraceEntry],
         degraded_services: set[str],
         pending_actions: list[dict],
+        on_event: Callable[[dict], None] | None = None,
     ) -> Any:
+        def record_trace(trace: TraceEntry) -> None:
+            traces.append(trace)
+            if on_event:
+                on_event({"type": "trace", "entry": trace.to_dict()})
+
+        if on_event:
+            on_event({"type": "status", "label": f"Running {name}..."})
+
         try:
             if name == "list_inventory_items":
                 data, trace = self.gateway.list_items(
                     low_stock_only=bool(args.get("low_stock_only", False)),
                     category=str(args.get("category", "") or ""),
                 )
-                traces.append(trace)
+                record_trace(trace)
                 return {"items": data, "count": len(data)}
 
             if name == "get_item_by_sku":
                 data, trace = self.gateway.get_item_by_sku(str(args["sku"]))
-                traces.append(trace)
+                record_trace(trace)
                 return data
 
             if name == "get_stock_movements":
                 data, trace = self.gateway.get_stock_movements(str(args["sku"]))
-                traces.append(trace)
+                record_trace(trace)
                 return {"movements": data, "count": len(data)}
 
             if name == "list_customers":
                 data, trace = self.gateway.list_customers(segment=str(args.get("segment", "") or ""))
-                traces.append(trace)
+                record_trace(trace)
                 return {"customers": data, "count": len(data)}
 
             if name == "get_customer_orders":
                 data, trace = self.gateway.get_customer_orders(int(args["customer_id"]))
-                traces.append(trace)
+                record_trace(trace)
                 return {"orders": data, "count": len(data)}
 
             if name == "get_top_selling_skus":
                 data, trace = self.gateway.get_top_selling_skus(limit=int(args.get("limit", 5)))
-                traces.append(trace)
+                record_trace(trace)
                 return {"top_selling_skus": data}
 
             if name == "search_policies":
                 data, trace = self.policies.search(str(args.get("query", "")))
-                traces.append(trace)
+                record_trace(trace)
                 return {"policies": data}
 
             if name == "propose_restock":
@@ -418,12 +486,12 @@ class LlmOrchestrator:
                 item_name = sku
                 try:
                     item, t_item = self.gateway.get_item_by_sku(sku)
-                    traces.append(t_item)
+                    record_trace(t_item)
                     current_stock = item["stock_quantity"]
                     item_name = item["name"]
                 except ServiceUnavailableError as exc:
                     if exc.trace:
-                        traces.append(exc.trace)
+                        record_trace(exc.trace)
                     degraded_services.add(exc.service)
 
                 sign = "+" if delta > 0 else ""
@@ -441,6 +509,33 @@ class LlmOrchestrator:
                 pending_actions.append(action)
                 return {"proposed_action": action, "status": "AWAITING_USER_APPROVAL"}
 
+            if name == "propose_create_item":
+                sku = str(args["sku"]).strip().upper()
+                item_name = str(args["name"]).strip()
+                category = str(args["category"]).strip()
+                unit_price = round(float(args["unit_price"]), 2)
+                stock_quantity = int(args["stock_quantity"])
+                reorder_threshold = int(args.get("reorder_threshold", 5))
+
+                summary = (
+                    f"Create item {sku} ({item_name}) · {category} · "
+                    f"${unit_price:.2f} · initial stock {stock_quantity} (threshold {reorder_threshold})"
+                )
+                action = self.actions.create(
+                    action_type="CREATE_ITEM",
+                    summary=summary,
+                    payload={
+                        "sku": sku,
+                        "name": item_name,
+                        "category": category,
+                        "unit_price": unit_price,
+                        "stock_quantity": stock_quantity,
+                        "reorder_threshold": reorder_threshold,
+                    },
+                )
+                pending_actions.append(action)
+                return {"proposed_action": action, "status": "AWAITING_USER_APPROVAL"}
+
             if name == "propose_order":
                 customer_id = int(args["customer_id"])
                 items = [
@@ -450,11 +545,11 @@ class LlmOrchestrator:
                 customer_name = f"Customer #{customer_id}"
                 try:
                     cust, t_cust = self.gateway.get_customer(customer_id)
-                    traces.append(t_cust)
+                    record_trace(t_cust)
                     customer_name = cust["full_name"]
                 except ServiceUnavailableError as exc:
                     if exc.trace:
-                        traces.append(exc.trace)
+                        record_trace(exc.trace)
                     degraded_services.add(exc.service)
 
                 items_text = ", ".join(f"{i['quantity']}x {i['item_sku']}" for i in items)
@@ -471,7 +566,7 @@ class LlmOrchestrator:
 
         except ServiceUnavailableError as exc:
             if exc.trace:
-                traces.append(exc.trace)
+                record_trace(exc.trace)
             degraded_services.add(exc.service)
             return {
                 "error": "service_unavailable",
@@ -481,12 +576,17 @@ class LlmOrchestrator:
             }
         except DownstreamDomainError as exc:
             if exc.trace:
-                traces.append(exc.trace)
+                record_trace(exc.trace)
             return {"error": exc.grpc_code.lower(), "service": exc.service, "detail": exc.detail}
         except (KeyError, ValueError, TypeError) as exc:
             return {"error": "invalid_tool_arguments", "detail": str(exc)}
 
-    def chat(self, user_message: str, history: list[dict[str, str]] | None = None) -> dict:
+    def chat(
+        self,
+        user_message: str,
+        history: list[dict[str, str]] | None = None,
+        on_event: Callable[[dict], None] | None = None,
+    ) -> dict:
         traces: list[TraceEntry] = []
         degraded_services: set[str] = set()
         pending_actions: list[dict] = []
@@ -501,10 +601,23 @@ class LlmOrchestrator:
 
         llm_meta: dict[str, Any] = {}
         final_reply = ""
+        force_ollama = False
+        failover_reason: str | None = None
 
         # allow up to 4 tool-calling rounds before forcing a final answer
         for _ in range(4):
-            completion, llm_meta = self._call_completion(messages, traces)
+            completion, llm_meta = self._call_completion(
+                messages,
+                traces,
+                force_ollama=force_ollama,
+                prior_failover_reason=failover_reason,
+                on_event=on_event,
+            )
+            # stay on Ollama for the remaining rounds of this request once failover happens
+            if llm_meta.get("provider") == "ollama":
+                force_ollama = True
+                failover_reason = llm_meta.get("failover_reason")
+
             msg = completion.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None) or []
 
@@ -523,7 +636,14 @@ class LlmOrchestrator:
                 except json.JSONDecodeError:
                     parsed_args = {}
 
-                result = self._run_tool(tc.function.name, parsed_args, traces, degraded_services, pending_actions)
+                result = self._run_tool(
+                    tc.function.name,
+                    parsed_args,
+                    traces,
+                    degraded_services,
+                    pending_actions,
+                    on_event=on_event,
+                )
                 messages.append(
                     {
                         "role": "tool",
@@ -562,6 +682,18 @@ class LlmOrchestrator:
                 sku=payload["sku"],
                 delta=int(payload["delta"]),
                 reason=payload.get("reason", "RESTOCK"),
+            )
+            updated = self.actions.update_status(action_id, "APPROVED", result=item)
+            return {"action": updated, "data": item, "trace": [trace.to_dict()]}
+
+        if action["action_type"] == "CREATE_ITEM":
+            item, trace = self.gateway.create_item(
+                sku=payload["sku"],
+                name=payload["name"],
+                category=payload["category"],
+                unit_price=float(payload["unit_price"]),
+                stock_quantity=int(payload["stock_quantity"]),
+                reorder_threshold=int(payload["reorder_threshold"]),
             )
             updated = self.actions.update_status(action_id, "APPROVED", result=item)
             return {"action": updated, "data": item, "trace": [trace.to_dict()]}

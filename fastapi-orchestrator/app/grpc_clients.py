@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -58,8 +59,14 @@ class GrpcGateway:
         self.insights_addr = insights_addr or os.getenv("INSIGHTS_GRPC_ADDR", "localhost:9091")
         self.rpc_timeout_sec = rpc_timeout_sec
 
-        self._inventory_channel = grpc.insecure_channel(self.inventory_addr)
-        self._insights_channel = grpc.insecure_channel(self.insights_addr)
+        self._channel_lock = threading.Lock()
+        self._channel_options = [
+            ("grpc.initial_reconnect_backoff_ms", 500),
+            ("grpc.max_reconnect_backoff_ms", 2000),
+            ("grpc.min_reconnect_backoff_ms", 500),
+        ]
+        self._inventory_channel = grpc.insecure_channel(self.inventory_addr, options=self._channel_options)
+        self._insights_channel = grpc.insecure_channel(self.insights_addr, options=self._channel_options)
         self._inventory_stub = inventory_pb2_grpc.InventoryServiceStub(self._inventory_channel)
         self._insights_stub = insights_pb2_grpc.InsightsServiceStub(self._insights_channel)
 
@@ -73,7 +80,25 @@ class GrpcGateway:
         self._inventory_channel.close()
         self._insights_channel.close()
 
-    def _execute_rpc(self, service: str, method: str, call_fn: Callable[[], Any]) -> tuple[Any, TraceEntry]:
+    def _recreate_channel(self, service: str) -> None:
+        # rebuild channel on recovery so Docker DNS / backoff state resets immediately
+        with self._channel_lock:
+            if service == INVENTORY_SERVICE:
+                self._inventory_channel.close()
+                self._inventory_channel = grpc.insecure_channel(self.inventory_addr, options=self._channel_options)
+                self._inventory_stub = inventory_pb2_grpc.InventoryServiceStub(self._inventory_channel)
+            elif service == INSIGHTS_SERVICE:
+                self._insights_channel.close()
+                self._insights_channel = grpc.insecure_channel(self.insights_addr, options=self._channel_options)
+                self._insights_stub = insights_pb2_grpc.InsightsServiceStub(self._insights_channel)
+
+    def _execute_rpc(
+        self,
+        service: str,
+        method: str,
+        call_fn: Callable[[], Any],
+        params: str | None = None,
+    ) -> tuple[Any, TraceEntry]:
         breaker = self.breakers[service]
         start = time.perf_counter()
 
@@ -82,22 +107,27 @@ class GrpcGateway:
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
             reason = f"Simulated chaos outage active for {service}"
             breaker.record_failure(reason)
-            trace = TraceEntry(service=service, method=method, protocol="gRPC", status="CHAOS_OUTAGE", latency_ms=latency_ms, error=reason)
+            trace = TraceEntry(service=service, method=method, protocol="gRPC", status="CHAOS_OUTAGE", latency_ms=latency_ms, params=params, error=reason)
             raise ServiceUnavailableError(service=service, reason=reason, status_tag="CHAOS_OUTAGE", trace=trace)
+
+        prev_state = breaker.snapshot()["state"]
 
         # fast-fail when circuit breaker is open
         if not breaker.allow_request():
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
             snap = breaker.snapshot()
             reason = f"Circuit breaker OPEN for {service} (retry in {snap['retry_after_sec']}s)"
-            trace = TraceEntry(service=service, method=method, protocol="gRPC", status="CIRCUIT_OPEN", latency_ms=latency_ms, error=reason)
+            trace = TraceEntry(service=service, method=method, protocol="gRPC", status="CIRCUIT_OPEN", latency_ms=latency_ms, params=params, error=reason)
             raise ServiceUnavailableError(service=service, reason=reason, status_tag="CIRCUIT_OPEN", trace=trace)
+
+        if prev_state == "HALF_OPEN":
+            self._recreate_channel(service)
 
         try:
             response = call_fn()
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
             breaker.record_success()
-            trace = TraceEntry(service=service, method=method, protocol="gRPC", status="OK", latency_ms=latency_ms)
+            trace = TraceEntry(service=service, method=method, protocol="gRPC", status="OK", latency_ms=latency_ms, params=params)
             return response, trace
         except grpc.RpcError as exc:
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
@@ -113,6 +143,7 @@ class GrpcGateway:
                     protocol="gRPC",
                     status=code.name,
                     latency_ms=latency_ms,
+                    params=params,
                     error=details,
                 )
                 raise DownstreamDomainError(
@@ -130,6 +161,7 @@ class GrpcGateway:
                 protocol="gRPC",
                 status=code.name if code in _GRPC_INFRA_CODES else "ERROR",
                 latency_ms=latency_ms,
+                params=params,
                 error=details,
             )
             raise ServiceUnavailableError(
@@ -140,11 +172,17 @@ class GrpcGateway:
             ) from exc
 
     def list_items(self, low_stock_only: bool = False, category: str = "") -> tuple[list[dict], TraceEntry]:
+        parts = []
+        if low_stock_only:
+            parts.append("low_stock_only=true")
+        if category:
+            parts.append(f'category="{category}"')
         req = inventory_pb2.ListItemsRequest(low_stock_only=low_stock_only, category=category)
         resp, trace = self._execute_rpc(
             INVENTORY_SERVICE,
             "InventoryService/ListItems",
             lambda: self._inventory_stub.ListItems(req, timeout=self.rpc_timeout_sec),
+            params=", ".join(parts) or None,
         )
         return [self._item_to_dict(i) for i in resp.items], trace
 
@@ -154,6 +192,7 @@ class GrpcGateway:
             INVENTORY_SERVICE,
             "InventoryService/GetItemBySku",
             lambda: self._inventory_stub.GetItemBySku(req, timeout=self.rpc_timeout_sec),
+            params=f'sku="{sku}"',
         )
         return self._item_to_dict(resp), trace
 
@@ -178,15 +217,18 @@ class GrpcGateway:
             INVENTORY_SERVICE,
             "InventoryService/CreateItem",
             lambda: self._inventory_stub.CreateItem(req, timeout=self.rpc_timeout_sec),
+            params=f'sku="{sku}", qty={stock_quantity}',
         )
         return self._item_to_dict(resp), trace
 
     def adjust_stock(self, sku: str, delta: int, reason: str = "ADJUSTMENT") -> tuple[dict, TraceEntry]:
+        sign = "+" if delta > 0 else ""
         req = inventory_pb2.AdjustStockRequest(sku=sku, delta=delta, reason=reason)
         resp, trace = self._execute_rpc(
             INVENTORY_SERVICE,
             "InventoryService/AdjustStock",
             lambda: self._inventory_stub.AdjustStock(req, timeout=self.rpc_timeout_sec),
+            params=f'sku="{sku}", delta={sign}{delta}, reason="{reason}"',
         )
         return self._item_to_dict(resp), trace
 
@@ -196,6 +238,7 @@ class GrpcGateway:
             INVENTORY_SERVICE,
             "InventoryService/GetStockMovements",
             lambda: self._inventory_stub.GetStockMovements(req, timeout=self.rpc_timeout_sec),
+            params=f'sku="{sku}"',
         )
         movements = [
             {
@@ -215,6 +258,7 @@ class GrpcGateway:
             INSIGHTS_SERVICE,
             "InsightsService/ListCustomers",
             lambda: self._insights_stub.ListCustomers(req, timeout=self.rpc_timeout_sec),
+            params=f'segment="{segment}"' if segment else None,
         )
         return [self._customer_to_dict(c) for c in resp.customers], trace
 
@@ -224,6 +268,7 @@ class GrpcGateway:
             INSIGHTS_SERVICE,
             "InsightsService/GetCustomer",
             lambda: self._insights_stub.GetCustomer(req, timeout=self.rpc_timeout_sec),
+            params=f"customer_id={customer_id}",
         )
         return self._customer_to_dict(resp), trace
 
@@ -233,6 +278,7 @@ class GrpcGateway:
             INSIGHTS_SERVICE,
             "InsightsService/GetCustomerOrders",
             lambda: self._insights_stub.GetCustomerOrders(req, timeout=self.rpc_timeout_sec),
+            params=f"customer_id={customer_id}",
         )
         return [self._order_to_dict(o) for o in resp.orders], trace
 
@@ -250,6 +296,7 @@ class GrpcGateway:
             INSIGHTS_SERVICE,
             "InsightsService/CreateOrder",
             lambda: self._insights_stub.CreateOrder(req, timeout=self.rpc_timeout_sec),
+            params=f"customer_id={customer_id}, items={len(items)}",
         )
         return self._order_to_dict(resp), trace
 
@@ -259,6 +306,7 @@ class GrpcGateway:
             INSIGHTS_SERVICE,
             "InsightsService/GetTopSellingSkus",
             lambda: self._insights_stub.GetTopSellingSkus(req, timeout=self.rpc_timeout_sec),
+            params=f"limit={limit}",
         )
         skus = [
             {

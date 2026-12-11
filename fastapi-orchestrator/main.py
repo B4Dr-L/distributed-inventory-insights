@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
+import queue
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.grpc_clients import INSIGHTS_SERVICE, INVENTORY_SERVICE, GrpcGateway
 from app.llm_agent import LlmOrchestrator, PendingActionStore
@@ -275,6 +278,48 @@ async def search_policies(
 async def chat_with_assistant(body: ChatRequestBody):
     history = [m.model_dump() for m in body.history]
     return orchestrator.chat(user_message=body.message, history=history)
+
+
+@app.post("/api/chat/stream", tags=["AI Assistant"])
+async def chat_with_assistant_stream(body: ChatRequestBody):
+    history = [m.model_dump() for m in body.history]
+    events: queue.Queue[dict | None] = queue.Queue()
+
+    def worker():
+        try:
+            result = orchestrator.chat(user_message=body.message, history=history, on_event=events.put)
+            events.put({"type": "done", "payload": result})
+        except ServiceUnavailableError as exc:
+            events.put(
+                {
+                    "type": "error",
+                    "detail": exc.reason,
+                    "trace": [exc.trace.to_dict()] if exc.trace else [],
+                }
+            )
+        except Exception as exc:
+            events.put({"type": "error", "detail": str(exc), "trace": []})
+        finally:
+            events.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def event_generator():
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/actions/pending", tags=["AI Assistant"])

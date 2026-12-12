@@ -52,12 +52,12 @@ export default function ChatPane({
       <div className="px-6 py-6 flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto space-y-5">
         {messages.length === 0 ? (
-          <div className="py-20 max-w-md mx-auto text-center space-y-2">
+          <div className="py-20 max-w-md mx-auto text-center space-y-1.5">
             <h1 className="text-sm font-semibold text-slate-900">
-              Ask about inventory, customers, or policies
+              NovaTech Assistant
             </h1>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              Requests are orchestrated live across Spring Boot gRPC microservices, Policy RAG, and Gemini with local Ollama fallback.
+            <p className="text-xs text-slate-500">
+              Ask about stock levels, customer orders, or store policies.
             </p>
           </div>
         ) : (
@@ -159,7 +159,7 @@ export default function ChatPane({
 
                       return (
                         <div key={act.action_id} className="text-xs text-slate-400">
-                          Proposal rejected. Database unchanged.
+                          Rejected.
                         </div>
                       );
                     })}

@@ -77,9 +77,7 @@ export default function DataTab({
 
       <div>
         <div className="flex items-center justify-between mb-2">
-          <span className="text-xs font-semibold text-slate-600">
-            Inventory <span className="font-normal text-slate-400">(click row for movements)</span>
-          </span>
+          <span className="text-xs font-semibold text-slate-600">Inventory</span>
           <button
             type="button"
             onClick={onRefresh}
@@ -158,9 +156,7 @@ export default function DataTab({
       </div>
 
       <div>
-        <div className="text-xs font-semibold text-slate-600 mb-2">
-          Customers <span className="font-normal text-slate-400">(click row for orders)</span>
-        </div>
+        <div className="text-xs font-semibold text-slate-600 mb-2">Customers</div>
         <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
           {customersError ? (
             <div className="px-3.5 py-4 text-xs text-red-600 text-center">{customersError}</div>

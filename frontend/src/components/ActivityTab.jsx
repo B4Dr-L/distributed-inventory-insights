@@ -4,18 +4,22 @@ export default function ActivityTab({ traces, sending, liveStatus }) {
   if ((!traces || traces.length === 0) && !sending) {
     return (
       <div className="text-xs text-slate-400 py-10 text-center">
-        Send a message to inspect gRPC, Policy RAG, and LLM calls.
+        No activity yet.
       </div>
     );
   }
 
-  const maxMs = Math.max(...(traces || []).map((t) => Number(t.latency_ms) || 0), 100);
+  const maxMs = Math.max(...(traces || []).map((t) => Number(t.latency_ms) || 0), 10);
+  const maxLog = Math.log10(maxMs + 1);
 
   return (
     <div className="space-y-2">
       {(traces || []).map((t, idx) => {
         const ms = Number(t.latency_ms) || 0;
-        const pct = Math.max(3, Math.min(100, Math.round((ms / maxMs) * 100)));
+        // log10 scale keeps 2ms, 20ms, 200ms, and 9000ms visually distinct
+        const pct = ms <= 0
+          ? 2
+          : Math.max(3, Math.min(100, Math.round((Math.log10(ms + 1) / maxLog) * 100)));
         const isWarn = t.status === 'FAILOVER' || t.status === 'SKIPPED';
         const isErr = t.status !== 'OK' && !isWarn;
 

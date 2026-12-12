@@ -303,8 +303,8 @@ export default function App() {
   return (
     <div className="h-screen flex flex-col bg-white text-slate-900 overflow-hidden">
       <header className="h-12 px-5 border-b border-slate-200 bg-white flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-2.5 h-2.5 rounded-sm bg-blue-700 inline-block shrink-0" />
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img src="/logo.png" alt="NovaTech" className="w-6 h-6 shrink-0" />
           <span className="text-sm font-semibold tracking-tight text-slate-900">NovaTech</span>
           <span className="text-slate-300">/</span>
           <span className="text-xs text-slate-500 truncate">Inventory &amp; Customer Insights</span>

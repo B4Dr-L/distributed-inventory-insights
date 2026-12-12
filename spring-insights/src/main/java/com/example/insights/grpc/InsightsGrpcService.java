@@ -11,6 +11,7 @@ import io.grpc.stub.StreamObserver;
 import net.devh.boot.grpc.server.service.GrpcService;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
@@ -22,15 +23,18 @@ public class InsightsGrpcService extends InsightsServiceGrpc.InsightsServiceImpl
     private final CustomerRepository customerRepository;
     private final CustomerOrderRepository orderRepository;
     private final OrderItemRepository orderItemRepository;
+    private final TransactionTemplate txTemplate;
 
     public InsightsGrpcService(
             CustomerRepository customerRepository,
             CustomerOrderRepository orderRepository,
-            OrderItemRepository orderItemRepository
+            OrderItemRepository orderItemRepository,
+            TransactionTemplate txTemplate
     ) {
         this.customerRepository = customerRepository;
         this.orderRepository = orderRepository;
         this.orderItemRepository = orderItemRepository;
+        this.txTemplate = txTemplate;
     }
 
     @Override
@@ -73,7 +77,6 @@ public class InsightsGrpcService extends InsightsServiceGrpc.InsightsServiceImpl
     }
 
     @Override
-    @Transactional
     public void createOrder(CreateOrderRequest request, StreamObserver<OrderResponse> responseObserver) {
         long customerId = request.getCustomerId();
         if (customerId <= 0) {
@@ -89,15 +92,7 @@ public class InsightsGrpcService extends InsightsServiceGrpc.InsightsServiceImpl
             return;
         }
 
-        Customer customer = customerRepository.findById(customerId).orElse(null);
-        if (customer == null) {
-            responseObserver.onError(Status.NOT_FOUND
-                    .withDescription("Customer not found for ID: " + customerId)
-                    .asRuntimeException());
-            return;
-        }
-
-        double total = 0.0;
+        double totalCalc = 0.0;
         for (OrderItemInput input : request.getItemsList()) {
             if (input.getItemSku().trim().isEmpty() || input.getQuantity() <= 0 || input.getUnitPrice() < 0) {
                 responseObserver.onError(Status.INVALID_ARGUMENT
@@ -105,22 +100,37 @@ public class InsightsGrpcService extends InsightsServiceGrpc.InsightsServiceImpl
                         .asRuntimeException());
                 return;
             }
-            total += input.getQuantity() * input.getUnitPrice();
+            totalCalc += input.getQuantity() * input.getUnitPrice();
         }
-        total = Math.round(total * 100.0) / 100.0;
+        final double total = Math.round(totalCalc * 100.0) / 100.0;
 
-        CustomerOrder order = new CustomerOrder(customer, "CONFIRMED", total, Instant.now());
-        for (OrderItemInput input : request.getItemsList()) {
-            order.addItem(new OrderItem(
-                    input.getItemSku().trim().toUpperCase(Locale.ROOT),
-                    input.getQuantity(),
-                    input.getUnitPrice()
-            ));
+        // commit transaction before replying so immediate follow-up queries see the order
+        try {
+            OrderResponse response = txTemplate.execute(status -> {
+                Customer customer = customerRepository.findById(customerId).orElse(null);
+                if (customer == null) {
+                    throw Status.NOT_FOUND
+                            .withDescription("Customer not found for ID: " + customerId)
+                            .asRuntimeException();
+                }
+
+                CustomerOrder order = new CustomerOrder(customer, "CONFIRMED", total, Instant.now());
+                for (OrderItemInput input : request.getItemsList()) {
+                    order.addItem(new OrderItem(
+                            input.getItemSku().trim().toUpperCase(Locale.ROOT),
+                            input.getQuantity(),
+                            input.getUnitPrice()
+                    ));
+                }
+
+                CustomerOrder saved = orderRepository.save(order);
+                return toOrderResponse(saved);
+            });
+            responseObserver.onNext(response);
+            responseObserver.onCompleted();
+        } catch (io.grpc.StatusRuntimeException ex) {
+            responseObserver.onError(ex);
         }
-
-        CustomerOrder saved = orderRepository.save(order);
-        responseObserver.onNext(toOrderResponse(saved));
-        responseObserver.onCompleted();
     }
 
     @Override

@@ -8,6 +8,7 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import net.devh.boot.grpc.server.service.GrpcService;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
@@ -18,10 +19,16 @@ public class InventoryGrpcService extends InventoryServiceGrpc.InventoryServiceI
 
     private final InventoryItemRepository itemRepository;
     private final StockMovementRepository movementRepository;
+    private final TransactionTemplate txTemplate;
 
-    public InventoryGrpcService(InventoryItemRepository itemRepository, StockMovementRepository movementRepository) {
+    public InventoryGrpcService(
+            InventoryItemRepository itemRepository,
+            StockMovementRepository movementRepository,
+            TransactionTemplate txTemplate
+    ) {
         this.itemRepository = itemRepository;
         this.movementRepository = movementRepository;
+        this.txTemplate = txTemplate;
     }
 
     @Override
@@ -73,7 +80,6 @@ public class InventoryGrpcService extends InventoryServiceGrpc.InventoryServiceI
     }
 
     @Override
-    @Transactional
     public void createItem(CreateItemRequest request, StreamObserver<ItemResponse> responseObserver) {
         String sku = request.getSku().trim().toUpperCase(Locale.ROOT);
         String name = request.getName().trim();
@@ -91,32 +97,38 @@ public class InventoryGrpcService extends InventoryServiceGrpc.InventoryServiceI
                     .asRuntimeException());
             return;
         }
-        if (itemRepository.existsBySkuIgnoreCase(sku)) {
-            responseObserver.onError(Status.ALREADY_EXISTS
-                    .withDescription("Inventory item already exists for SKU: " + sku)
-                    .asRuntimeException());
-            return;
+
+        // commit transaction before calling onNext/onCompleted so rapid follow-up reads see the write
+        try {
+            ItemResponse response = txTemplate.execute(status -> {
+                if (itemRepository.existsBySkuIgnoreCase(sku)) {
+                    throw Status.ALREADY_EXISTS
+                            .withDescription("Inventory item already exists for SKU: " + sku)
+                            .asRuntimeException();
+                }
+
+                InventoryItem saved = itemRepository.save(new InventoryItem(
+                        sku,
+                        name,
+                        category,
+                        request.getUnitPrice(),
+                        request.getStockQuantity(),
+                        request.getReorderThreshold()
+                ));
+
+                if (saved.getStockQuantity() > 0) {
+                    movementRepository.save(new StockMovement(saved.getSku(), saved.getStockQuantity(), "RESTOCK", Instant.now()));
+                }
+                return toItemResponse(saved);
+            });
+            responseObserver.onNext(response);
+            responseObserver.onCompleted();
+        } catch (io.grpc.StatusRuntimeException ex) {
+            responseObserver.onError(ex);
         }
-
-        InventoryItem saved = itemRepository.save(new InventoryItem(
-                sku,
-                name,
-                category,
-                request.getUnitPrice(),
-                request.getStockQuantity(),
-                request.getReorderThreshold()
-        ));
-
-        if (saved.getStockQuantity() > 0) {
-            movementRepository.save(new StockMovement(saved.getSku(), saved.getStockQuantity(), "RESTOCK", Instant.now()));
-        }
-
-        responseObserver.onNext(toItemResponse(saved));
-        responseObserver.onCompleted();
     }
 
     @Override
-    @Transactional
     public void adjustStock(AdjustStockRequest request, StreamObserver<ItemResponse> responseObserver) {
         String sku = request.getSku().trim();
         int delta = request.getDelta();
@@ -129,29 +141,34 @@ public class InventoryGrpcService extends InventoryServiceGrpc.InventoryServiceI
             return;
         }
 
-        InventoryItem item = itemRepository.findBySkuIgnoreCase(sku).orElse(null);
-        if (item == null) {
-            responseObserver.onError(Status.NOT_FOUND
-                    .withDescription("Inventory item not found for SKU: " + sku)
-                    .asRuntimeException());
-            return;
+        // commit transaction before replying so back-to-back stock adjustments never read stale stock
+        try {
+            ItemResponse response = txTemplate.execute(status -> {
+                InventoryItem item = itemRepository.findBySkuIgnoreCase(sku).orElse(null);
+                if (item == null) {
+                    throw Status.NOT_FOUND
+                            .withDescription("Inventory item not found for SKU: " + sku)
+                            .asRuntimeException();
+                }
+
+                int updatedQty = item.getStockQuantity() + delta;
+                if (updatedQty < 0) {
+                    throw Status.FAILED_PRECONDITION
+                            .withDescription("Insufficient stock for SKU " + item.getSku()
+                                    + ": current=" + item.getStockQuantity() + ", requested delta=" + delta)
+                            .asRuntimeException();
+                }
+
+                item.setStockQuantity(updatedQty);
+                InventoryItem saved = itemRepository.save(item);
+                movementRepository.save(new StockMovement(saved.getSku(), delta, reason, Instant.now()));
+                return toItemResponse(saved);
+            });
+            responseObserver.onNext(response);
+            responseObserver.onCompleted();
+        } catch (io.grpc.StatusRuntimeException ex) {
+            responseObserver.onError(ex);
         }
-
-        int updatedQty = item.getStockQuantity() + delta;
-        if (updatedQty < 0) {
-            responseObserver.onError(Status.FAILED_PRECONDITION
-                    .withDescription("Insufficient stock for SKU " + item.getSku()
-                            + ": current=" + item.getStockQuantity() + ", requested delta=" + delta)
-                    .asRuntimeException());
-            return;
-        }
-
-        item.setStockQuantity(updatedQty);
-        InventoryItem saved = itemRepository.save(item);
-        movementRepository.save(new StockMovement(saved.getSku(), delta, reason, Instant.now()));
-
-        responseObserver.onNext(toItemResponse(saved));
-        responseObserver.onCompleted();
     }
 
     @Override

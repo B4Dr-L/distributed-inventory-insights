@@ -1,0 +1,4 @@
+scenario,samples,mean_ms,p95_ms,http_status
+Healthy gRPC (CB CLOSED),20,7.79,7.85,200
+Real Outage (Pre-Breaker Trips),3,170.66,504.32,503
+Real Outage (CB OPEN Fast-Fail),20,2.02,2.4,503

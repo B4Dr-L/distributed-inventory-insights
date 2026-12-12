@@ -5,6 +5,7 @@ target/
 
 # Python
 .venv/
+.pytest_cache/
 __pycache__/
 *.py[cod]
 fastapi-orchestrator/generated/

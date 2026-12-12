@@ -1,0 +1,6 @@
+component,samples,mean_ms,min_ms,max_ms
+Policy RAG (local TF-IDF),2,0.1,0.04,0.16
+Inventory gRPC (:9090),1,6.73,6.73,6.73
+Insights gRPC (:9091),2,6.45,4.19,8.71
+Cloud LLM (Gemini 3.5 Flash Lite),4,1926.45,955.99,2297.77
+Local Fallback (Ollama qwen2.5:3b),2,19400.18,7541.33,31259.03

@@ -1,0 +1,11 @@
+endpoint,concurrency,requests,mean_ms,p95_ms,max_ms,throughput_rps,error_rate_pct
+/api/inventory/items,1,40,8.62,9.26,10.18,115.62,0.0
+/api/inventory/items,5,40,32.06,50.57,54.65,148.06,0.0
+/api/inventory/items,10,40,60.8,149.07,238.37,145.62,0.0
+/api/inventory/items,25,100,148.79,300.13,650.64,144.99,0.0
+/api/inventory/items,50,200,346.15,920.85,1334.86,126.34,0.0
+/api/insights/top-selling,1,40,12.84,16.24,19.2,77.61,0.0
+/api/insights/top-selling,5,40,31.84,52.64,76.63,147.5,0.0
+/api/insights/top-selling,10,40,68.24,115.06,117.77,124.95,0.0
+/api/insights/top-selling,25,100,179.14,469.5,728.26,122.85,0.0
+/api/insights/top-selling,50,200,439.78,1226.66,1908.7,101.78,0.0

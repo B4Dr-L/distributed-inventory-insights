@@ -306,7 +306,12 @@ async def chat_with_assistant_stream(body: ChatRequestBody):
 
     def event_generator():
         while True:
-            item = events.get()
+            try:
+                item = events.get(timeout=10.0)
+            except queue.Empty:
+                # SSE comment keeps Nginx/browser streams alive during slow local Ollama inference
+                yield ": keep-alive\n\n"
+                continue
             if item is None:
                 break
             yield f"data: {json.dumps(item)}\n\n"
